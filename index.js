@@ -22,7 +22,7 @@ export async function connectToMongoDB() {
 }
 
 const connectedClient = await connectToMongoDB();
-const db = connectedClient.db('PizzaHub');
+const db = connectedClient.db('pizzaHub');
 
 app.get('/', (req, res) => {
     res.send('Hello World!');
