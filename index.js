@@ -42,6 +42,31 @@ app.get('/', (req, res) => {
     res.send('Hello World!');
 });
 
+app.use((req, res) => {
+    res.status(404).json({
+        success: false,
+        message: `Route not found: ${req.method} ${req.originalUrl}`,
+    });
+});
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+    const status = err?.status || err?.statusCode || 500;
+    if (status >= 500) {
+        console.error(err);
+    }
+    const isParseError =
+        err?.type === 'entity.parse.failed' || err instanceof SyntaxError;
+    res.status(status).json({
+        success: false,
+        message: isParseError
+            ? 'Malformed JSON in request body'
+            : status >= 500
+              ? 'Internal server error'
+              : err?.message || 'Request failed',
+    });
+});
+
 app.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
 });
