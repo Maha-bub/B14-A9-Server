@@ -17,7 +17,24 @@ if (missingEnvVars.length > 0) {
     process.exit(1);
 }
 
-app.use(cors());
+const allowedOrigins = [
+    'http://localhost:3000',
+    process.env.FRONTEND_URL,
+].filter(Boolean);
+
+app.use(
+    cors({
+        origin(origin, callback) {
+            if (!origin || allowedOrigins.includes(origin)) {
+                return callback(null, true);
+            }
+            const error = new Error('Origin not allowed by CORS');
+            error.status = 403;
+            return callback(error);
+        },
+        credentials: true,
+    })
+);
 app.use(express.json());
 
 const client = new MongoClient(`mongodb+srv://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@cluster0.uhujvlp.mongodb.net/`);
