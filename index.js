@@ -1,7 +1,7 @@
 import express from 'express';
 import 'dotenv/config';
 import cors from 'cors';
-import { MongoClient } from 'mongodb';
+import { MongoClient, ObjectId } from 'mongodb';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -57,6 +57,86 @@ try {
 
 app.get('/', (req, res) => {
     res.send('Hello World!');
+});
+
+const productsCollection = db.collection('products');
+
+app.get('/api/products', async (req, res, next) => {
+    try {
+        const category =
+            typeof req.query.category === 'string'
+                ? req.query.category.trim()
+                : '';
+        const page = Number(req.query.page ?? 1);
+        const limit = Number(req.query.limit ?? 20);
+
+        if (
+            !Number.isInteger(page) ||
+            !Number.isInteger(limit) ||
+            page < 1 ||
+            limit < 1 ||
+            limit > 100
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid pagination parameters',
+            });
+        }
+
+        const filter =
+            category && category !== 'all' ? { categories: category } : {};
+        const total = await productsCollection.countDocuments(filter);
+        const products = await productsCollection
+            .find(filter)
+            .sort({ name: 1 })
+            .skip((page - 1) * limit)
+            .limit(limit)
+            .toArray();
+
+        return res.json({
+            success: true,
+            message: 'Products retrieved successfully',
+            data: products,
+            meta: {
+                page,
+                limit,
+                total,
+                totalPages: Math.ceil(total / limit),
+            },
+        });
+    } catch (err) {
+        return next(err);
+    }
+});
+
+app.get('/api/products/:id', async (req, res, next) => {
+    try {
+        if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid product id',
+            });
+        }
+
+        const product = await productsCollection.findOne({
+            _id: new ObjectId(req.params.id),
+        });
+
+        if (!product) {
+            return res.status(404).json({
+                success: false,
+                message: 'Product not found',
+            });
+        }
+
+        return res.json({
+            success: true,
+            message: 'Product retrieved successfully',
+            data: product,
+        });
+    } catch (err) {
+        return next(err);
+    }
 });
 
 app.use((req, res) => {
