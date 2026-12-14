@@ -2,11 +2,17 @@ import express from 'express';
 import 'dotenv/config';
 import cors from 'cors';
 import { MongoClient, ObjectId } from 'mongodb';
+import { betterAuth } from 'better-auth';
+import { mongodbAdapter } from '@better-auth/mongo-adapter';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-const requiredEnvVars = ['DB_USERNAME', 'DB_PASSWORD'];
+const requiredEnvVars = [
+    'DB_USERNAME',
+    'DB_PASSWORD',
+    'BETTER_AUTH_SECRET',
+];
 const missingEnvVars = requiredEnvVars.filter(
     (name) => !process.env[name]?.trim()
 );
@@ -55,8 +61,104 @@ try {
     process.exit(1);
 }
 
+// Shares the frontend better-auth database + secret so sessions issued by
+// the Next.js frontend can be verified here. Do not add auth endpoints here
+// without coordinating with the frontend (see AGENTS.md).
+const auth = betterAuth({
+    secret: process.env.BETTER_AUTH_SECRET,
+    baseURL: `http://localhost:${PORT}`,
+    database: mongodbAdapter(db, { client }),
+    user: {
+        additionalFields: {
+            role: {
+                type: ['customer', 'vendor', 'admin'],
+                input: false,
+                defaultValue: 'customer',
+            },
+            requestedRole: {
+                type: ['customer', 'vendor', 'admin'],
+                required: true,
+                input: true,
+                defaultValue: 'customer',
+            },
+        },
+    },
+});
+
+async function requireAuth(req, res, next) {
+    try {
+        const headers = new Headers();
+        if (req.headers.cookie) {
+            headers.set('cookie', req.headers.cookie);
+        }
+        if (req.headers.authorization) {
+            headers.set('authorization', req.headers.authorization);
+        }
+
+        const session = await auth.api.getSession({ headers });
+
+        if (!session?.user) {
+            return res.status(401).json({
+                success: false,
+                message: 'Unauthorized',
+            });
+        }
+
+        req.user = {
+            id: session.user.id,
+            name: session.user.name,
+            email: session.user.email,
+            image: session.user.image ?? null,
+            emailVerified: session.user.emailVerified,
+            role: session.user.role ?? 'customer',
+            createdAt: session.user.createdAt,
+            updatedAt: session.user.updatedAt,
+        };
+        req.session = session.session;
+
+        return next();
+    } catch (err) {
+        return next(err);
+    }
+}
+
+function requireRole(...roles) {
+    return (req, res, next) => {
+        if (!req.user) {
+            return res.status(401).json({
+                success: false,
+                message: 'Unauthorized',
+            });
+        }
+        if (!roles.includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Forbidden',
+            });
+        }
+        return next();
+    };
+}
+
 app.get('/', (req, res) => {
     res.send('Hello World!');
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+    return res.json({
+        success: true,
+        message: 'Current user retrieved successfully',
+        data: {
+            id: req.user.id,
+            name: req.user.name,
+            email: req.user.email,
+            image: req.user.image,
+            emailVerified: req.user.emailVerified,
+            role: req.user.role,
+            createdAt: req.user.createdAt,
+            updatedAt: req.user.updatedAt,
+        },
+    });
 });
 
 const productsCollection = db.collection('products');
