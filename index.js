@@ -2,6 +2,8 @@ import express from 'express';
 import 'dotenv/config';
 import cors from 'cors';
 import { MongoClient, ObjectId } from 'mongodb';
+import multer from 'multer';
+import Stripe from 'stripe';
 import { betterAuth } from 'better-auth';
 import { mongodbAdapter } from '@better-auth/mongo-adapter';
 
@@ -171,21 +173,38 @@ app.get('/', (req, res) => {
     res.send('Hello World!');
 });
 
-app.get('/api/auth/me', requireAuth, (req, res) => {
-    return res.json({
-        success: true,
-        message: 'Current user retrieved successfully',
-        data: {
-            id: req.user.id,
-            name: req.user.name,
-            email: req.user.email,
-            image: req.user.image,
-            emailVerified: req.user.emailVerified,
-            role: req.user.role,
-            createdAt: req.user.createdAt,
-            updatedAt: req.user.updatedAt,
-        },
-    });
+app.get('/api/auth/me', requireAuth, async (req, res, next) => {
+    try {
+        let isPremium = false;
+        let premiumSince = null;
+        if (ObjectId.isValid(req.user.id)) {
+            const doc = await usersCollection.findOne(
+                { _id: new ObjectId(req.user.id) },
+                { projection: { isPremium: 1, premiumAt: 1 } }
+            );
+            isPremium = doc?.isPremium === true;
+            premiumSince = doc?.premiumAt ?? null;
+        }
+
+        return res.json({
+            success: true,
+            message: 'Current user retrieved successfully',
+            data: {
+                id: req.user.id,
+                name: req.user.name,
+                email: req.user.email,
+                image: req.user.image,
+                emailVerified: req.user.emailVerified,
+                role: req.user.role,
+                isPremium,
+                premiumSince,
+                createdAt: req.user.createdAt,
+                updatedAt: req.user.updatedAt,
+            },
+        });
+    } catch (err) {
+        return next(err);
+    }
 });
 
 const productsCollection = db.collection('products');
@@ -1838,6 +1857,308 @@ app.get(
                     total,
                     totalPages: Math.ceil(total / limit),
                 },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+// ---------------------------------------------------------------------------
+// Image upload (ImgBB)
+// ---------------------------------------------------------------------------
+
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set([
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+]);
+
+const imageUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MAX_IMAGE_BYTES },
+    fileFilter(req, file, callback) {
+        if (ALLOWED_IMAGE_TYPES.has(file.mimetype)) {
+            return callback(null, true);
+        }
+        const error = new Error('Only JPEG, PNG, WebP or GIF images are allowed');
+        error.status = 400;
+        return callback(error);
+    },
+});
+
+app.post(
+    '/api/uploads/image',
+    requireAuth,
+    (req, res, next) => {
+        imageUpload.single('image')(req, res, (err) => {
+            if (!err) return next();
+            if (err instanceof multer.MulterError) {
+                const message =
+                    err.code === 'LIMIT_FILE_SIZE'
+                        ? 'Image must be 5MB or smaller'
+                        : 'Invalid image upload';
+                return res.status(400).json({ success: false, message });
+            }
+            return next(err);
+        });
+    },
+    async (req, res, next) => {
+        try {
+            if (!req.file) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'An image file is required',
+                });
+            }
+
+            const apiKey = process.env.IMGBB_API_KEY;
+            if (!apiKey?.trim()) {
+                return res.status(503).json({
+                    success: false,
+                    message: 'Image upload is not configured',
+                });
+            }
+
+            const formData = new FormData();
+            formData.append(
+                'image',
+                new Blob([req.file.buffer], { type: req.file.mimetype }),
+                req.file.originalname || 'image'
+            );
+
+            let upstream;
+            try {
+                upstream = await fetch(
+                    `https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`,
+                    { method: 'POST', body: formData }
+                );
+            } catch (err) {
+                console.error(
+                    'ImgBB upload request failed:',
+                    err instanceof Error ? err.message : err
+                );
+                return res.status(502).json({
+                    success: false,
+                    message: 'Image upload failed',
+                });
+            }
+
+            const payload = await upstream.json().catch(() => null);
+            const url = payload?.data?.url;
+            if (!upstream.ok || !url) {
+                console.error('ImgBB upload rejected:', upstream.status);
+                return res.status(502).json({
+                    success: false,
+                    message: 'Image upload failed',
+                });
+            }
+
+            return res.status(201).json({
+                success: true,
+                message: 'Image uploaded successfully',
+                data: { url },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+// ---------------------------------------------------------------------------
+// Vendor Premium (Stripe Checkout, one-time payment)
+// ---------------------------------------------------------------------------
+
+let stripeClient = null;
+function getStripe() {
+    const secretKey = process.env.STRIPE_SECRET_KEY;
+    if (!secretKey?.trim()) {
+        return null;
+    }
+    if (!stripeClient) {
+        stripeClient = new Stripe(secretKey);
+    }
+    return stripeClient;
+}
+
+function premiumNotConfigured(res) {
+    return res.status(503).json({
+        success: false,
+        message: 'Premium payments are not configured',
+    });
+}
+
+async function findUserPremium(userId) {
+    if (!ObjectId.isValid(userId)) {
+        return false;
+    }
+    const doc = await usersCollection.findOne(
+        { _id: new ObjectId(userId) },
+        { projection: { isPremium: 1 } }
+    );
+    return doc?.isPremium === true;
+}
+
+app.post(
+    '/api/payments/create-checkout-session',
+    requireAuth,
+    requireRole('vendor'),
+    async (req, res, next) => {
+        try {
+            const stripe = getStripe();
+            const priceId = process.env.STRIPE_PRICE_ID?.trim();
+            if (!stripe || !priceId) {
+                return premiumNotConfigured(res);
+            }
+
+            if (await findUserPremium(req.user.id)) {
+                return res.status(409).json({
+                    success: false,
+                    message: 'Vendor Premium is already active',
+                });
+            }
+
+            const frontendUrl = (
+                process.env.FRONTEND_URL || 'http://localhost:3000'
+            ).replace(/\/$/, '');
+
+            const session = await stripe.checkout.sessions.create({
+                mode: 'payment',
+                customer_email: req.user.email,
+                line_items: [{ price: priceId, quantity: 1 }],
+                metadata: { userId: req.user.id, email: req.user.email },
+                success_url: `${frontendUrl}/dashboard/vendor/premium?session_id={CHECKOUT_SESSION_ID}`,
+                cancel_url: `${frontendUrl}/dashboard/vendor/premium?checkout=cancelled`,
+            });
+
+            return res.status(201).json({
+                success: true,
+                message: 'Checkout session created successfully',
+                data: { url: session.url, sessionId: session.id },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.post(
+    '/api/payments/verify-session',
+    requireAuth,
+    requireRole('vendor'),
+    async (req, res, next) => {
+        try {
+            const stripe = getStripe();
+            const priceId = process.env.STRIPE_PRICE_ID?.trim();
+            if (!stripe || !priceId) {
+                return premiumNotConfigured(res);
+            }
+
+            const sessionId =
+                typeof req.body?.sessionId === 'string'
+                    ? req.body.sessionId.trim()
+                    : '';
+            if (!sessionId || sessionId.length > 200) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid checkout session',
+                });
+            }
+
+            let session;
+            try {
+                session = await stripe.checkout.sessions.retrieve(sessionId);
+            } catch (err) {
+                if (err?.type === 'StripeInvalidRequestError') {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid checkout session',
+                    });
+                }
+                throw err;
+            }
+
+            const lineItems = await stripe.checkout.sessions.listLineItems(
+                sessionId
+            );
+            const items = lineItems?.data ?? [];
+            const lineItem = items[0];
+
+            const verified =
+                session.metadata?.userId === req.user.id &&
+                session.mode === 'payment' &&
+                session.payment_status === 'paid' &&
+                items.length === 1 &&
+                lineItem.quantity === 1 &&
+                lineItem.price?.id === priceId &&
+                session.currency === lineItem.currency &&
+                session.amount_total === lineItem.amount_total;
+
+            if (!verified) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Payment verification failed',
+                });
+            }
+
+            // Idempotent: a processed session never grants benefits twice.
+            const existingPayment = await paymentsCollection.findOne({
+                stripeSessionId: sessionId,
+            });
+            if (existingPayment) {
+                return res.json({
+                    success: true,
+                    message: 'Premium already activated',
+                    data: { isPremium: true },
+                });
+            }
+
+            const now = new Date();
+            try {
+                await paymentsCollection.insertOne({
+                    userId: req.user.id,
+                    email: req.user.email,
+                    stripeSessionId: sessionId,
+                    stripePaymentIntentId:
+                        typeof session.payment_intent === 'string'
+                            ? session.payment_intent
+                            : null,
+                    amountTotal: session.amount_total,
+                    currency: session.currency,
+                    priceId,
+                    status: 'paid',
+                    createdAt: now,
+                });
+            } catch (err) {
+                if (err?.code === 11000) {
+                    return res.json({
+                        success: true,
+                        message: 'Premium already activated',
+                        data: { isPremium: true },
+                    });
+                }
+                throw err;
+            }
+
+            if (ObjectId.isValid(req.user.id)) {
+                await usersCollection.updateOne(
+                    { _id: new ObjectId(req.user.id) },
+                    {
+                        $set: {
+                            isPremium: true,
+                            premiumAt: now,
+                            updatedAt: now,
+                        },
+                    }
+                );
+            }
+
+            return res.json({
+                success: true,
+                message: 'Vendor Premium activated successfully',
+                data: { isPremium: true },
             });
         } catch (err) {
             return next(err);
