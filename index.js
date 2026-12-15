@@ -85,26 +85,22 @@ const auth = betterAuth({
     },
 });
 
-async function requireAuth(req, res, next) {
-    try {
-        const headers = new Headers();
-        if (req.headers.cookie) {
-            headers.set('cookie', req.headers.cookie);
-        }
-        if (req.headers.authorization) {
-            headers.set('authorization', req.headers.authorization);
-        }
+async function resolveSessionUser(req) {
+    const headers = new Headers();
+    if (req.headers.cookie) {
+        headers.set('cookie', req.headers.cookie);
+    }
+    if (req.headers.authorization) {
+        headers.set('authorization', req.headers.authorization);
+    }
 
-        const session = await auth.api.getSession({ headers });
+    const session = await auth.api.getSession({ headers });
+    if (!session?.user) {
+        return null;
+    }
 
-        if (!session?.user) {
-            return res.status(401).json({
-                success: false,
-                message: 'Unauthorized',
-            });
-        }
-
-        req.user = {
+    return {
+        user: {
             id: session.user.id,
             name: session.user.name,
             email: session.user.email,
@@ -113,9 +109,40 @@ async function requireAuth(req, res, next) {
             role: session.user.role ?? 'customer',
             createdAt: session.user.createdAt,
             updatedAt: session.user.updatedAt,
-        };
-        req.session = session.session;
+        },
+        session: session.session,
+    };
+}
 
+async function requireAuth(req, res, next) {
+    try {
+        const resolved = await resolveSessionUser(req);
+
+        if (!resolved) {
+            return res.status(401).json({
+                success: false,
+                message: 'Unauthorized',
+            });
+        }
+
+        req.user = resolved.user;
+        req.session = resolved.session;
+
+        return next();
+    } catch (err) {
+        return next(err);
+    }
+}
+
+// Like requireAuth, but anonymous requests continue without a user. Used on
+// public reads that may reveal more to the owner or an admin.
+async function softAuth(req, res, next) {
+    try {
+        const resolved = await resolveSessionUser(req);
+        if (resolved) {
+            req.user = resolved.user;
+            req.session = resolved.session;
+        }
         return next();
     } catch (err) {
         return next(err);
@@ -162,6 +189,85 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
 });
 
 const productsCollection = db.collection('products');
+const ordersCollection = db.collection('orders');
+const addressesCollection = db.collection('addresses');
+const usersCollection = db.collection('user');
+const paymentsCollection = db.collection('payments');
+
+try {
+    await productsCollection.createIndex(
+        { status: 1, isAvailable: 1, createdAt: -1 }
+    );
+    await productsCollection.createIndex({ vendorId: 1, createdAt: -1 });
+    await productsCollection.createIndex({ categories: 1 });
+    await productsCollection.createIndex(
+        { vendorId: 1, name: 1 },
+        { unique: true }
+    );
+    await ordersCollection.createIndex({ customerId: 1, createdAt: -1 });
+    await ordersCollection.createIndex({ vendorId: 1, createdAt: -1 });
+    await ordersCollection.createIndex({ status: 1, createdAt: -1 });
+    await addressesCollection.createIndex({ userId: 1, createdAt: 1 });
+    await paymentsCollection.createIndex({ stripeSessionId: 1 }, { unique: true });
+    await paymentsCollection.createIndex({ userId: 1, createdAt: -1 });
+} catch (err) {
+    console.error(
+        'Failed to create database indexes:',
+        err instanceof Error ? err.message : err
+    );
+}
+
+// Only approved, available products are publicly visible. Legacy documents
+// without a status (none should exist) are treated as not public.
+const PUBLIC_PRODUCT_FILTER = {
+    status: 'approved',
+    isAvailable: { $ne: false },
+};
+
+function parsePagination(req) {
+    const page = Number(req.query.page ?? 1);
+    const limit = Number(req.query.limit ?? 20);
+    if (
+        !Number.isInteger(page) ||
+        !Number.isInteger(limit) ||
+        page < 1 ||
+        limit < 1 ||
+        limit > 100
+    ) {
+        return null;
+    }
+    return { page, limit };
+}
+
+function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isProductPubliclyVisible(product) {
+    return (
+        product.status === 'approved' && product.isAvailable !== false
+    );
+}
+
+function canViewProduct(req, product) {
+    if (product.status === 'approved') {
+        return true;
+    }
+    if (!req.user) {
+        return false;
+    }
+    return (
+        req.user.role === 'admin' ||
+        String(product.vendorId) === String(req.user.id)
+    );
+}
+
+const PRODUCT_SORTS = {
+    'price-asc': { price: 1 },
+    'price-desc': { price: -1 },
+    newest: { createdAt: -1 },
+    rating: { rating: -1, reviews: -1 },
+};
 
 app.get('/api/products', async (req, res, next) => {
     try {
@@ -169,28 +275,80 @@ app.get('/api/products', async (req, res, next) => {
             typeof req.query.category === 'string'
                 ? req.query.category.trim()
                 : '';
-        const page = Number(req.query.page ?? 1);
-        const limit = Number(req.query.limit ?? 20);
+        const search =
+            typeof req.query.search === 'string'
+                ? req.query.search.trim()
+                : '';
+        const sort =
+            typeof req.query.sort === 'string' ? req.query.sort.trim() : '';
+        const pagination = parsePagination(req);
 
-        if (
-            !Number.isInteger(page) ||
-            !Number.isInteger(limit) ||
-            page < 1 ||
-            limit < 1 ||
-            limit > 100
-        ) {
+        if (!pagination) {
             return res.status(400).json({
                 success: false,
                 message: 'Invalid pagination parameters',
             });
         }
+        const { page, limit } = pagination;
 
-        const filter =
-            category && category !== 'all' ? { categories: category } : {};
+        if (search.length > 80) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid search parameters',
+            });
+        }
+
+        let minPrice;
+        let maxPrice;
+        if (req.query.minPrice !== undefined) {
+            minPrice = Number(req.query.minPrice);
+            if (!Number.isFinite(minPrice) || minPrice < 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid price range parameters',
+                });
+            }
+        }
+        if (req.query.maxPrice !== undefined) {
+            maxPrice = Number(req.query.maxPrice);
+            if (!Number.isFinite(maxPrice) || maxPrice < 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid price range parameters',
+                });
+            }
+        }
+        if (
+            minPrice !== undefined &&
+            maxPrice !== undefined &&
+            minPrice > maxPrice
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid price range parameters',
+            });
+        }
+
+        const filter = { ...PUBLIC_PRODUCT_FILTER };
+        if (category && category !== 'all') {
+            filter.categories = category;
+        }
+        if (search) {
+            filter.name = {
+                $regex: escapeRegExp(search),
+                $options: 'i',
+            };
+        }
+        if (minPrice !== undefined || maxPrice !== undefined) {
+            filter.price = {};
+            if (minPrice !== undefined) filter.price.$gte = minPrice;
+            if (maxPrice !== undefined) filter.price.$lte = maxPrice;
+        }
+
         const total = await productsCollection.countDocuments(filter);
         const products = await productsCollection
             .find(filter, { projection: { vendorId: 0 } })
-            .sort({ name: 1 })
+            .sort(PRODUCT_SORTS[sort] ?? { name: 1 })
             .skip((page - 1) * limit)
             .limit(limit)
             .toArray();
@@ -211,7 +369,63 @@ app.get('/api/products', async (req, res, next) => {
     }
 });
 
-app.get('/api/products/:id', async (req, res, next) => {
+// Must be registered before /api/products/:id so "mine" is not parsed as an id.
+app.get(
+    '/api/products/mine',
+    requireAuth,
+    requireRole('vendor', 'admin'),
+    async (req, res, next) => {
+        try {
+            const pagination = parsePagination(req);
+            if (!pagination) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid pagination parameters',
+                });
+            }
+            const { page, limit } = pagination;
+
+            const filter = { vendorId: req.user.id };
+            const status =
+                typeof req.query.status === 'string'
+                    ? req.query.status.trim()
+                    : '';
+            if (status) {
+                if (!['pending', 'approved', 'rejected'].includes(status)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid status parameter',
+                    });
+                }
+                filter.status = status;
+            }
+
+            const total = await productsCollection.countDocuments(filter);
+            const products = await productsCollection
+                .find(filter)
+                .sort({ createdAt: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit)
+                .toArray();
+
+            return res.json({
+                success: true,
+                message: 'Your products retrieved successfully',
+                data: products,
+                meta: {
+                    page,
+                    limit,
+                    total,
+                    totalPages: Math.ceil(total / limit),
+                },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.get('/api/products/:id', softAuth, async (req, res, next) => {
     try {
         if (!ObjectId.isValid(req.params.id)) {
             return res.status(400).json({
@@ -220,24 +434,25 @@ app.get('/api/products/:id', async (req, res, next) => {
             });
         }
 
-        const product = await productsCollection.findOne(
-            {
-                _id: new ObjectId(req.params.id),
-            },
-            { projection: { vendorId: 0 } }
-        );
+        const product = await productsCollection.findOne({
+            _id: new ObjectId(req.params.id),
+        });
 
-        if (!product) {
+        // Non-approved products are only visible to their owner or an
+        // admin; respond 404 so existence is not leaked publicly.
+        if (!product || !canViewProduct(req, product)) {
             return res.status(404).json({
                 success: false,
                 message: 'Product not found',
             });
         }
 
+        const { vendorId: _hiddenVendorId, ...visible } = product;
+
         return res.json({
             success: true,
             message: 'Product retrieved successfully',
-            data: product,
+            data: visible,
         });
     } catch (err) {
         return next(err);
@@ -351,6 +566,13 @@ function buildProductUpdates(body, { partial = false, existing = null } = {}) {
         updates.isVeg = body.isVeg;
     }
 
+    if ('isAvailable' in body) {
+        if (typeof body.isAvailable !== 'boolean') {
+            return { error: 'Invalid isAvailable value' };
+        }
+        updates.isAvailable = body.isAvailable;
+    }
+
     if ('badge' in body) {
         if (body.badge === null || body.badge === '') {
             updates.badge = null;
@@ -409,17 +631,34 @@ app.post(
             const product = {
                 deliveryTime: '25–35 min',
                 isVeg: false,
+                isAvailable: true,
                 badge: null,
                 oldPrice: null,
                 ...updates,
                 rating: 0,
                 reviews: 0,
                 vendorId: req.user.id,
+                vendorName: req.user.name,
+                // Vendor-created products need admin approval before they
+                // become public; admin-created products are approved.
+                status: req.user.role === 'admin' ? 'approved' : 'pending',
+                rejectionReason: null,
                 createdAt: now,
                 updatedAt: now,
             };
 
-            const result = await productsCollection.insertOne(product);
+            let result;
+            try {
+                result = await productsCollection.insertOne(product);
+            } catch (err) {
+                if (err?.code === 11000) {
+                    return res.status(409).json({
+                        success: false,
+                        message: 'A product with this name already exists',
+                    });
+                }
+                throw err;
+            }
 
             return res.status(201).json({
                 success: true,
@@ -477,6 +716,30 @@ app.patch(
                     success: false,
                     message: 'No valid fields to update',
                 });
+            }
+
+            // A vendor editing public-facing fields of an approved (or
+            // rejected) product sends it back for approval. Availability-only
+            // toggles keep the current approval state.
+            const PUBLIC_PRODUCT_FIELDS = [
+                'name',
+                'description',
+                'image',
+                'price',
+                'oldPrice',
+                'deliveryTime',
+                'isVeg',
+                'badge',
+                'categories',
+            ];
+            if (
+                req.user.role === 'vendor' &&
+                (existing.status === 'approved' ||
+                    existing.status === 'rejected') &&
+                PUBLIC_PRODUCT_FIELDS.some((field) => field in updates)
+            ) {
+                updates.status = 'pending';
+                updates.rejectionReason = null;
             }
 
             await productsCollection.updateOne(
@@ -539,6 +802,185 @@ app.delete(
                 success: true,
                 message: 'Product deleted successfully',
                 data: { id: req.params.id },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.get(
+    '/api/admin/products',
+    requireAuth,
+    requireRole('admin'),
+    async (req, res, next) => {
+        try {
+            const pagination = parsePagination(req);
+            if (!pagination) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid pagination parameters',
+                });
+            }
+            const { page, limit } = pagination;
+
+            const filter = {};
+            const status =
+                typeof req.query.status === 'string'
+                    ? req.query.status.trim()
+                    : '';
+            if (status) {
+                if (!['pending', 'approved', 'rejected'].includes(status)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid status parameter',
+                    });
+                }
+                filter.status = status;
+            }
+
+            const total = await productsCollection.countDocuments(filter);
+            const products = await productsCollection
+                .find(filter)
+                .sort({ createdAt: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit)
+                .toArray();
+
+            return res.json({
+                success: true,
+                message: 'Products retrieved successfully',
+                data: products,
+                meta: {
+                    page,
+                    limit,
+                    total,
+                    totalPages: Math.ceil(total / limit),
+                },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.patch(
+    '/api/admin/products/:id/approve',
+    requireAuth,
+    requireRole('admin'),
+    async (req, res, next) => {
+        try {
+            if (!ObjectId.isValid(req.params.id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid product id',
+                });
+            }
+
+            const result = await productsCollection.updateOne(
+                {
+                    _id: new ObjectId(req.params.id),
+                    status: { $ne: 'approved' },
+                },
+                {
+                    $set: {
+                        status: 'approved',
+                        rejectionReason: null,
+                        updatedAt: new Date(),
+                    },
+                }
+            );
+
+            if (result.matchedCount === 0) {
+                const existing = await productsCollection.findOne({
+                    _id: new ObjectId(req.params.id),
+                });
+                if (!existing) {
+                    return res.status(404).json({
+                        success: false,
+                        message: 'Product not found',
+                    });
+                }
+                return res.status(409).json({
+                    success: false,
+                    message: 'Product is already approved',
+                });
+            }
+
+            const updated = await productsCollection.findOne({
+                _id: new ObjectId(req.params.id),
+            });
+
+            return res.json({
+                success: true,
+                message: 'Product approved successfully',
+                data: updated,
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.patch(
+    '/api/admin/products/:id/reject',
+    requireAuth,
+    requireRole('admin'),
+    async (req, res, next) => {
+        try {
+            if (!ObjectId.isValid(req.params.id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid product id',
+                });
+            }
+
+            const reason = validateStringField(req.body?.reason, 300);
+            if (!reason) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'A rejection reason is required',
+                });
+            }
+
+            const result = await productsCollection.updateOne(
+                {
+                    _id: new ObjectId(req.params.id),
+                    status: { $ne: 'rejected' },
+                },
+                {
+                    $set: {
+                        status: 'rejected',
+                        rejectionReason: reason,
+                        updatedAt: new Date(),
+                    },
+                }
+            );
+
+            if (result.matchedCount === 0) {
+                const existing = await productsCollection.findOne({
+                    _id: new ObjectId(req.params.id),
+                });
+                if (!existing) {
+                    return res.status(404).json({
+                        success: false,
+                        message: 'Product not found',
+                    });
+                }
+                return res.status(409).json({
+                    success: false,
+                    message: 'Product is already rejected',
+                });
+            }
+
+            const updated = await productsCollection.findOne({
+                _id: new ObjectId(req.params.id),
+            });
+
+            return res.json({
+                success: true,
+                message: 'Product rejected successfully',
+                data: updated,
             });
         } catch (err) {
             return next(err);
