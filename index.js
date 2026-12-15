@@ -2,6 +2,7 @@ import express from 'express';
 import 'dotenv/config';
 import cors from 'cors';
 import { MongoClient, ObjectId } from 'mongodb';
+import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import Stripe from 'stripe';
 import { betterAuth } from 'better-auth';
@@ -87,6 +88,99 @@ const auth = betterAuth({
     },
 });
 
+// ---------------------------------------------------------------------------
+// JWT access tokens
+//
+// Authenticated users obtain a short-lived JWT from POST /api/auth/token
+// (which itself requires a valid Better Auth session or JWT). The token is
+// returned in the body (for Authorization: Bearer API clients) and set as an
+// httpOnly cookie for the browser. Verification resolves the user — and
+// crucially their ROLE — from MongoDB on every request. Token claims are
+// never trusted for authorization, and no client-sent user id/role is ever
+// accepted. Expired/tampered tokens are rejected.
+// ---------------------------------------------------------------------------
+
+const JWT_COOKIE_NAME = 'ph-access-token';
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN?.trim() || '1h';
+
+function getJwtSecret() {
+    const secret = process.env.JWT_SECRET?.trim();
+    return secret ? secret : null;
+}
+
+function jwtExpiresInSeconds() {
+    const match = /^(\d+)([smhd])$/.exec(JWT_EXPIRES_IN);
+    if (!match) return 3600;
+    const multipliers = { s: 1, m: 60, h: 3600, d: 86400 };
+    return Number(match[1]) * multipliers[match[2]];
+}
+
+function signAccessToken(user) {
+    return jwt.sign(
+        { email: user.email, name: user.name },
+        getJwtSecret(),
+        {
+            subject: String(user.id),
+            expiresIn: JWT_EXPIRES_IN,
+            algorithm: 'HS256',
+        }
+    );
+}
+
+function verifyAccessToken(token) {
+    const secret = getJwtSecret();
+    if (!secret || !token) return null;
+    try {
+        return jwt.verify(token, secret, { algorithms: ['HS256'] });
+    } catch {
+        return null;
+    }
+}
+
+function getCookieValue(req, name) {
+    const raw = req.headers.cookie;
+    if (!raw) return null;
+    for (const part of raw.split(';')) {
+        const trimmed = part.trim();
+        if (trimmed.startsWith(`${name}=`)) {
+            return trimmed.slice(name.length + 1);
+        }
+    }
+    return null;
+}
+
+async function resolveJwtUser(token) {
+    const payload = verifyAccessToken(token);
+    if (!payload?.sub || !ObjectId.isValid(payload.sub)) {
+        return null;
+    }
+    const doc = await usersCollection.findOne(
+        { _id: new ObjectId(payload.sub) },
+        {
+            projection: {
+                name: 1,
+                email: 1,
+                image: 1,
+                emailVerified: 1,
+                role: 1,
+                createdAt: 1,
+                updatedAt: 1,
+            },
+        }
+    );
+    if (!doc) return null;
+    return {
+        id: String(doc._id),
+        name: doc.name,
+        email: doc.email,
+        image: doc.image ?? null,
+        emailVerified: doc.emailVerified,
+        role: doc.role ?? 'customer',
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+    };
+}
+
 async function resolveSessionUser(req) {
     const headers = new Headers();
     if (req.headers.cookie) {
@@ -116,11 +210,51 @@ async function resolveSessionUser(req) {
     };
 }
 
+// Resolves the request user from (in order): Bearer JWT, JWT httpOnly
+// cookie, then the Better Auth session cookie. An explicitly presented but
+// invalid/expired Bearer token is rejected outright; an expired JWT cookie
+// falls through to the session so browsers keep working and can refresh.
+async function resolveRequestUser(req) {
+    const authorization = req.headers.authorization;
+    if (
+        typeof authorization === 'string' &&
+        authorization.toLowerCase().startsWith('bearer ')
+    ) {
+        const user = await resolveJwtUser(authorization.slice(7).trim());
+        return user
+            ? { user, session: null, authMethod: 'jwt-bearer' }
+            : { invalidBearer: true };
+    }
+
+    const cookieToken = getCookieValue(req, JWT_COOKIE_NAME);
+    if (cookieToken) {
+        const user = await resolveJwtUser(cookieToken);
+        if (user) {
+            return { user, session: null, authMethod: 'jwt-cookie' };
+        }
+    }
+
+    const resolved = await resolveSessionUser(req);
+    return resolved
+        ? {
+              user: resolved.user,
+              session: resolved.session,
+              authMethod: 'better-auth-session',
+          }
+        : null;
+}
+
 async function requireAuth(req, res, next) {
     try {
-        const resolved = await resolveSessionUser(req);
+        const resolved = await resolveRequestUser(req);
 
-        if (!resolved) {
+        if (resolved?.invalidBearer) {
+            return res.status(401).json({
+                success: false,
+                message: 'Invalid or expired token',
+            });
+        }
+        if (!resolved?.user) {
             return res.status(401).json({
                 success: false,
                 message: 'Unauthorized',
@@ -128,7 +262,8 @@ async function requireAuth(req, res, next) {
         }
 
         req.user = resolved.user;
-        req.session = resolved.session;
+        req.session = resolved.session ?? null;
+        req.authMethod = resolved.authMethod;
 
         return next();
     } catch (err) {
@@ -140,10 +275,11 @@ async function requireAuth(req, res, next) {
 // public reads that may reveal more to the owner or an admin.
 async function softAuth(req, res, next) {
     try {
-        const resolved = await resolveSessionUser(req);
-        if (resolved) {
+        const resolved = await resolveRequestUser(req);
+        if (resolved?.user) {
             req.user = resolved.user;
-            req.session = resolved.session;
+            req.session = resolved.session ?? null;
+            req.authMethod = resolved.authMethod;
         }
         return next();
     } catch (err) {
@@ -205,6 +341,53 @@ app.get('/api/auth/me', requireAuth, async (req, res, next) => {
     } catch (err) {
         return next(err);
     }
+});
+
+// Issues a short-lived JWT for the authenticated user. Requires an existing
+// valid credential (Better Auth session or JWT). The token is returned for
+// Bearer/API clients and also set as an httpOnly cookie for browsers.
+app.post('/api/auth/token', requireAuth, (req, res, next) => {
+    try {
+        if (!getJwtSecret()) {
+            return res.status(503).json({
+                success: false,
+                message: 'Token issuing is not configured',
+            });
+        }
+
+        const token = signAccessToken(req.user);
+
+        res.cookie(JWT_COOKIE_NAME, token, {
+            httpOnly: true,
+            sameSite: 'lax',
+            path: '/',
+            secure: process.env.NODE_ENV === 'production',
+            maxAge: jwtExpiresInSeconds() * 1000,
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: 'Access token issued successfully',
+            data: { token, tokenType: 'Bearer', expiresIn: JWT_EXPIRES_IN },
+        });
+    } catch (err) {
+        return next(err);
+    }
+});
+
+// Clears the JWT cookie. Stateless tokens remain valid until expiry if they
+// were copied elsewhere; browsers drop their copy here. Always succeeds.
+app.post('/api/auth/logout', softAuth, (req, res) => {
+    res.clearCookie(JWT_COOKIE_NAME, {
+        httpOnly: true,
+        sameSite: 'lax',
+        path: '/',
+        secure: process.env.NODE_ENV === 'production',
+    });
+    return res.json({
+        success: true,
+        message: 'Signed out successfully',
+    });
 });
 
 const productsCollection = db.collection('products');

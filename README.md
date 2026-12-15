@@ -22,9 +22,12 @@ reference, see [`PROJECT_CONTEXT.md`](./PROJECT_CONTEXT.md).
   multi-vendor carts split into one order per vendor, item snapshots,
   lifecycle-enforced status transitions (`pending → accepted → completed`,
   `cancelled`) with conditional updates and ownership checks
-- **Authentication bridge** — verifies Better Auth sessions issued by the
-  Next.js frontend (same MongoDB database + secret); role-based middleware
-  (`requireAuth`, `requireRole`, `softAuth`)
+- **Authentication bridge + JWT** — verifies Better Auth sessions issued by
+  the Next.js frontend (same MongoDB database + secret) and issues
+  short-lived HS256 JWTs (`POST /api/auth/token`: Bearer body token +
+  httpOnly cookie; `POST /api/auth/logout` clears it). Every private route
+  is protected; roles are always re-read from MongoDB — client-sent user
+  ids/roles are never trusted
 - **Admin API** — platform stats, user search/role management (self-change
   and last-admin demotion blocked), product approvals, order oversight
 - **Image upload** — `POST /api/uploads/image` (JPEG/PNG/WebP/GIF ≤ 5MB)
@@ -118,6 +121,8 @@ Copy `.env.example` to `.env` (gitignored — never commit it) and fill in:
 |---|---|---|
 | `DB_USERNAME` / `DB_PASSWORD` | ✅ | Atlas credentials; the SRV URI is assembled in `index.js` (URL-encode special chars in the password if needed) |
 | `BETTER_AUTH_SECRET` | ✅ | Must **match the frontend's** `BETTER_AUTH_SECRET` so sessions verify |
+| `JWT_SECRET` | ✅* | HS256 signing secret for access tokens (*token endpoints return 503 until set; session-cookie auth still works) |
+| `JWT_EXPIRES_IN` | — | Token lifetime, default `1h` (`s`/`m`/`h`/`d` suffixes) |
 | `PORT` | — | Default `5000` |
 | `FRONTEND_URL` | — | Extra allowed CORS origin (deployed frontend); `http://localhost:3000` is always allowed |
 | `IMGBB_API_KEY` | for uploads | ImgBB key; upload endpoint returns 503 until set |
@@ -190,6 +195,8 @@ All responses: `{ success, message, data?, meta? }`. Errors:
 | `GET/POST /api/users/me/addresses` | any | Saved addresses |
 | `DELETE /api/users/me/addresses/:id` | owner | Delete address |
 | `GET /api/auth/me` | any | Session user (+ `isPremium`) |
+| `POST /api/auth/token` | any | Issue JWT (Bearer body + httpOnly cookie) |
+| `POST /api/auth/logout` | any | Clear JWT cookie |
 | `POST /api/uploads/image` | any | Multipart image → ImgBB URL |
 | `POST /api/payments/create-checkout-session` | vendor | Stripe Premium checkout (409 if already Premium) |
 | `POST /api/payments/verify-session` | vendor | Server-side payment verification (idempotent) |

@@ -40,12 +40,31 @@ Better Auth directly (sign-in/up, profile update).
    Express, and no second auth system exists. `requireAuth` → 401,
    `requireRole(...)` → 403, `softAuth` for public reads that may show more
    to owners/admins.
-3. **Roles:** `user.role` ∈ `customer | vendor | admin` (`input: false` in
+3. **JWT access tokens:** `POST /api/auth/token` (requires a valid session
+   or JWT) issues a short-lived HS256 JWT (`JWT_SECRET`, `JWT_EXPIRES_IN`,
+   default `1h`), returned in the body for `Authorization: Bearer` API
+   clients and set as an httpOnly `ph-access-token` cookie for browsers.
+   `POST /api/auth/logout` clears that cookie. Resolution order in
+   `resolveRequestUser`: Bearer JWT → JWT cookie → Better Auth session
+   (an invalid Bearer token is rejected outright). For JWTs the user —
+   and their **role** — is loaded fresh from MongoDB on every request;
+   token claims are never trusted for authorization, and client-sent
+   user ids/roles are ignored everywhere (verified by smoke tests:
+   tampered/forged/expired tokens → 401).
+4. **Protected surface:** every non-public route requires auth — product
+   writes + `mine`, all `orders` (create/list/detail/status/cancel),
+   `addresses`, `uploads/image`, `payments/*`, all `admin/*`, `auth/me`.
+   Public: `GET /`, `GET /api/products`, `GET /api/products/:id`
+   (soft-auth; pending products visible only to owner/admin). Ownership is
+   checked server-side on every update/delete/read of owned resources
+   (products, orders, addresses), order transitions are conditional
+   updates, and all request bodies are whitelist-validated.
+5. **Roles:** `user.role` ∈ `customer | vendor | admin` (`input: false` in
    Better Auth), mirrored from `requestedRole` at sign-up by a frontend DB
    hook. **Public sign-up can only create customer/vendor** — selecting
    admin publicly is downgraded to customer in both the sign-up action and
    the DB hook. Google sign-ups are customers.
-4. **Admin bootstrap:** there is intentionally no public admin registration.
+6. **Admin bootstrap:** there is intentionally no public admin registration.
    Create/promote an admin with `node scripts/create-admin.mjs`
    (`ADMIN_EMAIL`, `ADMIN_PASSWORD`, optional `ADMIN_NAME` env vars; see the
    script header). Re-running resets the password — the recovery path, since
@@ -156,8 +175,9 @@ missing, 409 conflicts, 502 upload failure, 503 unconfigured integration,
 ## Environment variables
 
 Backend (`.env`, see `.env.example`): `DB_USERNAME`, `DB_PASSWORD`,
-`BETTER_AUTH_SECRET` (required); `PORT` (default 5000), `FRONTEND_URL`
-(extra CORS origin; `http://localhost:3000` always allowed);
+`BETTER_AUTH_SECRET` (required); `JWT_SECRET` (+ optional
+`JWT_EXPIRES_IN`, default `1h`) for access tokens; `PORT` (default 5000),
+`FRONTEND_URL` (extra CORS origin; `http://localhost:3000` always allowed);
 `IMGBB_API_KEY`; `STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID` (Premium).
 
 Frontend: `MONGODB_CLIENT_URI`, `BETTER_AUTH_SECRET` (same value as
