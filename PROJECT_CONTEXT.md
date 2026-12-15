@@ -217,11 +217,12 @@ and clean them up.
 - `rating`/`reviews` are server-set placeholders (0) — no review system yet.
 - No account suspension (Better Auth schema has no ban fields); admins
   manage roles instead.
-- Stripe Premium is configured in **test mode**: product "PizzaHub Vendor
-  Premium" (`prod_VoedeY6g7EujTc`), one-time price **$50.00 USD**
-  (`price_1Un1KgJnpGKzCFcQY8uWjsPJ`, stored as `STRIPE_PRICE_ID` in the
-  backend `.env`). For production, create the equivalent live-mode price
-  with live keys and swap the env values. ImgBB still needs
+- Stripe Premium is configured in **test mode**: product "Get-Premium"
+  (`prod_VoeYrrfXy5QTjL`), one-time price **$50.00 USD**
+  (`price_1Un1FnJnpGKzCFcQeP4tcRix`, stored as `STRIPE_PRICE_ID` in the
+  backend `.env`; supplied by the project owner). For production, create
+  the equivalent live-mode price with live keys and swap the env values.
+  ImgBB still needs
   `IMGBB_API_KEY`; until set, upload endpoints return 503 with a clear
   message and the UI degrades gracefully.
 - Homepage featured section falls back to the built-in sample pizzas until
