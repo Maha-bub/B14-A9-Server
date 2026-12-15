@@ -73,6 +73,7 @@ Better Auth directly (sign-in/up, profile update).
   "price": 12.99, "oldPrice": 15.99,           // oldPrice may be null
   "categories": ["bestseller", "spicy"],       // 1–5 lowercase tags
   "deliveryTime": "25–35 min", "isVeg": false,
+  "location": "Banani, Dhaka",                 // optional, nullable; menu filter
   "isAvailable": true,                          // false hides from public
   "badge": null,                                // e.g. "Bestseller"
   "rating": 0, "reviews": 0,                    // server-set, display only
@@ -116,7 +117,7 @@ Order lifecycle (enforced with conditional updates):
 
 Public:
 - `GET /` — `Hello World!` smoke text
-- `GET /api/products?category&search&sort&minPrice&maxPrice&page&limit`
+- `GET /api/products?category&search&location&sort&minPrice&maxPrice&page&limit`
 - `GET /api/products/:id` — pending/rejected visible only to owner/admin (else 404)
 
 Auth (any signed-in user):

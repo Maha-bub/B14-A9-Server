@@ -298,6 +298,10 @@ app.get('/api/products', async (req, res, next) => {
             typeof req.query.search === 'string'
                 ? req.query.search.trim()
                 : '';
+        const location =
+            typeof req.query.location === 'string'
+                ? req.query.location.trim()
+                : '';
         const sort =
             typeof req.query.sort === 'string' ? req.query.sort.trim() : '';
         const pagination = parsePagination(req);
@@ -314,6 +318,13 @@ app.get('/api/products', async (req, res, next) => {
             return res.status(400).json({
                 success: false,
                 message: 'Invalid search parameters',
+            });
+        }
+
+        if (location.length > 80) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid location parameters',
             });
         }
 
@@ -355,6 +366,12 @@ app.get('/api/products', async (req, res, next) => {
         if (search) {
             filter.name = {
                 $regex: escapeRegExp(search),
+                $options: 'i',
+            };
+        }
+        if (location) {
+            filter.location = {
+                $regex: escapeRegExp(location),
                 $options: 'i',
             };
         }
@@ -602,6 +619,16 @@ function buildProductUpdates(body, { partial = false, existing = null } = {}) {
         }
     }
 
+    if ('location' in body) {
+        if (body.location === null || body.location === '') {
+            updates.location = null;
+        } else {
+            const location = validateStringField(body.location, 80);
+            if (!location) return { error: 'Invalid location' };
+            updates.location = location;
+        }
+    }
+
     if ('categories' in body || !partial) {
         const categories = validateCategories(body.categories);
         if (!categories) return { error: 'Invalid categories' };
@@ -651,6 +678,7 @@ app.post(
                 deliveryTime: '25–35 min',
                 isVeg: false,
                 isAvailable: true,
+                location: null,
                 badge: null,
                 oldPrice: null,
                 ...updates,
@@ -750,6 +778,7 @@ app.patch(
                 'isVeg',
                 'badge',
                 'categories',
+                'location',
             ];
             if (
                 req.user.role === 'vendor' &&

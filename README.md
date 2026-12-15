@@ -175,7 +175,7 @@ All responses: `{ success, message, data?, meta? }`. Errors:
 | Method & path | Auth | Purpose |
 |---|---|---|
 | `GET /` | public | Smoke text |
-| `GET /api/products` | public | Approved+available list (`category, search, sort, minPrice, maxPrice, page, limit`) |
+| `GET /api/products` | public | Approved+available list (`category, search, location, sort, minPrice, maxPrice, page, limit`) |
 | `GET /api/products/:id` | public* | Detail (*pending visible to owner/admin) |
 | `GET /api/products/mine` | vendor/admin | Own products (`?status`) |
 | `POST /api/products` | vendor/admin | Create (vendor→pending, admin→approved) |
