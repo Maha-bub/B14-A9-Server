@@ -2029,8 +2029,8 @@ app.post(
                 customer_email: req.user.email,
                 line_items: [{ price: priceId, quantity: 1 }],
                 metadata: { userId: req.user.id, email: req.user.email },
-                success_url: `${frontendUrl}/dashboard/vendor/premium?session_id={CHECKOUT_SESSION_ID}`,
-                cancel_url: `${frontendUrl}/dashboard/vendor/premium?checkout=cancelled`,
+                success_url: `${frontendUrl}/dashboard/vendor/premium/success?session_id={CHECKOUT_SESSION_ID}`,
+                cancel_url: `${frontendUrl}/dashboard/vendor/premium/cancel`,
             });
 
             return res.status(201).json({

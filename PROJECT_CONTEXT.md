@@ -174,8 +174,10 @@ backend), `BETTER_AUTH_BASE_URL`, `GOOGLE_CLIENT_ID/SECRET`,
   key) → URL stored on product/profile. Without a key the endpoint returns
   503 and the URL field still works.
 - **Premium:** vendor → Stripe Checkout (one-time, env `STRIPE_PRICE_ID`) →
-  backend verifies the session server-side → `payments` record (unique
-  session id) + `user.isPremium`. The success URL alone never grants Premium.
+  Stripe returns to the private `/dashboard/vendor/premium/success` page
+  (or `/cancel` on abandonment), which calls the backend to verify the
+  session server-side → `payments` record (unique session id) +
+  `user.isPremium`. The success URL alone never grants Premium.
   Customer orders are cash-on-delivery; there is no customer Stripe checkout.
 
 ## Running locally (Windows PowerShell)
