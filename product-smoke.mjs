@@ -85,7 +85,10 @@ const patched = await call("PATCH", `/api/products/${productId}`, {
 console.log("OWNER_PATCH", patched.status, patched.json.data?.name)
 
 const detail = await call("GET", `/api/products/${productId}`)
-console.log("PUBLIC_DETAIL", detail.status, "VENDORID_HIDDEN", !("vendorId" in (detail.json.data ?? {})))
+console.log("PUBLIC_DETAIL_PENDING_HIDDEN_404", detail.status)
+// Owner can still view their pending product.
+const ownerDetail = await call("GET", `/api/products/${productId}`, { cookie: vendorA.cookie })
+console.log("OWNER_DETAIL", ownerDetail.status, "VENDORID_HIDDEN", !("vendorId" in (ownerDetail.json.data ?? {})))
 
 console.log("OWNER_DELETE", (await call("DELETE", `/api/products/${productId}`, { cookie: vendorA.cookie })).status)
 console.log("DETAIL_AFTER_DELETE", (await call("GET", `/api/products/${productId}`)).status)

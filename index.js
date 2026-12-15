@@ -988,6 +988,863 @@ app.patch(
     }
 );
 
+// ---------------------------------------------------------------------------
+// Orders
+// ---------------------------------------------------------------------------
+
+const ORDER_STATUSES = ['pending', 'accepted', 'completed', 'cancelled'];
+
+function roundMoney(value) {
+    return Math.round(value * 100) / 100;
+}
+
+function orderRelation(req, order) {
+    if (req.user.role === 'admin') return 'admin';
+    if (
+        req.user.role === 'customer' &&
+        String(order.customerId) === String(req.user.id)
+    ) {
+        return 'customer';
+    }
+    if (
+        req.user.role === 'vendor' &&
+        String(order.vendorId) === String(req.user.id)
+    ) {
+        return 'vendor';
+    }
+    return null;
+}
+
+app.post(
+    '/api/orders',
+    requireAuth,
+    requireRole('customer'),
+    async (req, res, next) => {
+        try {
+            const body = req.body ?? {};
+            if (!isPlainObject(body)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Request body must be a JSON object',
+                });
+            }
+
+            const deliveryName = validateStringField(body.delivery?.name, 80);
+            const deliveryPhone = validateStringField(
+                body.delivery?.phone,
+                30
+            );
+            const deliveryAddress = validateStringField(
+                body.delivery?.address,
+                300
+            );
+            if (!deliveryName || !deliveryPhone || !deliveryAddress) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid delivery details',
+                });
+            }
+
+            if (
+                !Array.isArray(body.items) ||
+                body.items.length < 1 ||
+                body.items.length > 20
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid order items',
+                });
+            }
+
+            // Merge duplicate products, validating ids and quantities.
+            const quantities = new Map();
+            for (const item of body.items) {
+                if (
+                    !isPlainObject(item) ||
+                    typeof item.productId !== 'string' ||
+                    !ObjectId.isValid(item.productId) ||
+                    !Number.isInteger(item.quantity) ||
+                    item.quantity < 1 ||
+                    item.quantity > 20
+                ) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid order items',
+                    });
+                }
+                const merged =
+                    (quantities.get(item.productId) ?? 0) + item.quantity;
+                if (merged > 20) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid order items',
+                    });
+                }
+                quantities.set(item.productId, merged);
+            }
+
+            const productIds = [...quantities.keys()].map(
+                (id) => new ObjectId(id)
+            );
+            const products = await productsCollection
+                .find({ _id: { $in: productIds } })
+                .toArray();
+            const byId = new Map(
+                products.map((product) => [String(product._id), product])
+            );
+
+            // Group items by vendor; each vendor gets their own order.
+            const groups = new Map();
+            for (const [productId, quantity] of quantities) {
+                const product = byId.get(productId);
+                if (
+                    !product ||
+                    !isProductPubliclyVisible(product) ||
+                    !product.vendorId
+                ) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'One or more pizzas are unavailable',
+                    });
+                }
+                const vendorId = String(product.vendorId);
+                if (!groups.has(vendorId)) {
+                    groups.set(vendorId, {
+                        vendorId,
+                        vendorName: product.vendorName ?? 'PizzaHub seller',
+                        items: [],
+                    });
+                }
+                const lineTotal = roundMoney(product.price * quantity);
+                groups.get(vendorId).items.push({
+                    productId,
+                    name: product.name,
+                    image: product.image,
+                    price: product.price,
+                    quantity,
+                    lineTotal,
+                });
+            }
+
+            const now = new Date();
+            const checkoutId = new ObjectId().toHexString();
+            const orders = [...groups.values()].map((group) => ({
+                checkoutId,
+                customerId: req.user.id,
+                customerName: req.user.name,
+                customerEmail: req.user.email,
+                vendorId: group.vendorId,
+                vendorName: group.vendorName,
+                items: group.items,
+                total: roundMoney(
+                    group.items.reduce((sum, item) => sum + item.lineTotal, 0)
+                ),
+                status: 'pending',
+                paymentMethod: 'cash-on-delivery',
+                delivery: {
+                    name: deliveryName,
+                    phone: deliveryPhone,
+                    address: deliveryAddress,
+                },
+                createdAt: now,
+                updatedAt: now,
+            }));
+
+            await ordersCollection.insertMany(orders);
+
+            return res.status(201).json({
+                success: true,
+                message: 'Order placed successfully',
+                data: { checkoutId, orders },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.get(
+    '/api/orders/my-orders',
+    requireAuth,
+    requireRole('customer'),
+    async (req, res, next) => {
+        try {
+            const pagination = parsePagination(req);
+            if (!pagination) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid pagination parameters',
+                });
+            }
+            const { page, limit } = pagination;
+
+            const filter = { customerId: req.user.id };
+            const status =
+                typeof req.query.status === 'string'
+                    ? req.query.status.trim()
+                    : '';
+            if (status) {
+                if (!ORDER_STATUSES.includes(status)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid status parameter',
+                    });
+                }
+                filter.status = status;
+            }
+
+            const total = await ordersCollection.countDocuments(filter);
+            const orders = await ordersCollection
+                .find(filter)
+                .sort({ createdAt: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit)
+                .toArray();
+
+            return res.json({
+                success: true,
+                message: 'Your orders retrieved successfully',
+                data: orders,
+                meta: {
+                    page,
+                    limit,
+                    total,
+                    totalPages: Math.ceil(total / limit),
+                },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.get(
+    '/api/orders/vendor',
+    requireAuth,
+    requireRole('vendor'),
+    async (req, res, next) => {
+        try {
+            const pagination = parsePagination(req);
+            if (!pagination) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid pagination parameters',
+                });
+            }
+            const { page, limit } = pagination;
+
+            const filter = { vendorId: req.user.id };
+            const status =
+                typeof req.query.status === 'string'
+                    ? req.query.status.trim()
+                    : '';
+            if (status) {
+                if (!ORDER_STATUSES.includes(status)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid status parameter',
+                    });
+                }
+                filter.status = status;
+            }
+
+            const total = await ordersCollection.countDocuments(filter);
+            const orders = await ordersCollection
+                .find(filter)
+                .sort({ createdAt: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit)
+                .toArray();
+
+            return res.json({
+                success: true,
+                message: 'Vendor orders retrieved successfully',
+                data: orders,
+                meta: {
+                    page,
+                    limit,
+                    total,
+                    totalPages: Math.ceil(total / limit),
+                },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.get('/api/orders/:id', requireAuth, async (req, res, next) => {
+    try {
+        if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid order id',
+            });
+        }
+
+        const order = await ordersCollection.findOne({
+            _id: new ObjectId(req.params.id),
+        });
+        if (!order) {
+            return res.status(404).json({
+                success: false,
+                message: 'Order not found',
+            });
+        }
+        if (!orderRelation(req, order)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Forbidden',
+            });
+        }
+
+        return res.json({
+            success: true,
+            message: 'Order retrieved successfully',
+            data: order,
+        });
+    } catch (err) {
+        return next(err);
+    }
+});
+
+const ORDER_TRANSITIONS = {
+    accepted: { roles: ['vendor'], from: ['pending'] },
+    completed: { roles: ['vendor', 'admin'], from: ['accepted'] },
+    cancelled: { roles: ['vendor', 'customer', 'admin'], from: ['pending', 'accepted'] },
+};
+
+app.patch('/api/orders/:id/status', requireAuth, async (req, res, next) => {
+    try {
+        if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid order id',
+            });
+        }
+
+        const target = req.body?.status;
+        if (typeof target !== 'string' || !(target in ORDER_TRANSITIONS)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid order status',
+            });
+        }
+
+        const order = await ordersCollection.findOne({
+            _id: new ObjectId(req.params.id),
+        });
+        if (!order) {
+            return res.status(404).json({
+                success: false,
+                message: 'Order not found',
+            });
+        }
+
+        const relation = orderRelation(req, order);
+        const transition = ORDER_TRANSITIONS[target];
+        if (!relation || !transition.roles.includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: 'Forbidden',
+            });
+        }
+        // Customers may only cancel orders that are still pending.
+        const allowedFrom =
+            target === 'cancelled' && req.user.role === 'customer'
+                ? ['pending']
+                : transition.from;
+        if (!allowedFrom.includes(order.status)) {
+            return res.status(409).json({
+                success: false,
+                message: `Order cannot move from ${order.status} to ${target}`,
+            });
+        }
+
+        const result = await ordersCollection.updateOne(
+            { _id: order._id, status: order.status },
+            { $set: { status: target, updatedAt: new Date() } }
+        );
+        if (result.matchedCount === 0) {
+            return res.status(409).json({
+                success: false,
+                message: 'Order status was already changed',
+            });
+        }
+
+        const updated = await ordersCollection.findOne({ _id: order._id });
+        return res.json({
+            success: true,
+            message: 'Order status updated successfully',
+            data: updated,
+        });
+    } catch (err) {
+        return next(err);
+    }
+});
+
+app.patch('/api/orders/:id/cancel', requireAuth, async (req, res, next) => {
+    try {
+        if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid order id',
+            });
+        }
+
+        const order = await ordersCollection.findOne({
+            _id: new ObjectId(req.params.id),
+        });
+        if (!order) {
+            return res.status(404).json({
+                success: false,
+                message: 'Order not found',
+            });
+        }
+        if (orderRelation(req, order) !== 'customer') {
+            return res.status(403).json({
+                success: false,
+                message: 'Forbidden',
+            });
+        }
+        if (order.status !== 'pending') {
+            return res.status(409).json({
+                success: false,
+                message: 'Only pending orders can be cancelled',
+            });
+        }
+
+        const result = await ordersCollection.updateOne(
+            { _id: order._id, status: 'pending' },
+            { $set: { status: 'cancelled', updatedAt: new Date() } }
+        );
+        if (result.matchedCount === 0) {
+            return res.status(409).json({
+                success: false,
+                message: 'Order status was already changed',
+            });
+        }
+
+        const updated = await ordersCollection.findOne({ _id: order._id });
+        return res.json({
+            success: true,
+            message: 'Order cancelled successfully',
+            data: updated,
+        });
+    } catch (err) {
+        return next(err);
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+app.get('/api/users/me/addresses', requireAuth, async (req, res, next) => {
+    try {
+        const addresses = await addressesCollection
+            .find({ userId: req.user.id })
+            .sort({ createdAt: 1 })
+            .toArray();
+
+        return res.json({
+            success: true,
+            message: 'Addresses retrieved successfully',
+            data: addresses,
+        });
+    } catch (err) {
+        return next(err);
+    }
+});
+
+app.post('/api/users/me/addresses', requireAuth, async (req, res, next) => {
+    try {
+        const body = req.body ?? {};
+        if (!isPlainObject(body)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Request body must be a JSON object',
+            });
+        }
+
+        const address = validateStringField(body.address, 300);
+        const phone = validateStringField(body.phone, 30);
+        if (!address || !phone) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid address details',
+            });
+        }
+        const label =
+            body.label === undefined
+                ? 'Home'
+                : validateStringField(body.label, 30);
+        if (!label) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid address label',
+            });
+        }
+
+        const now = new Date();
+        const doc = {
+            userId: req.user.id,
+            label,
+            address,
+            phone,
+            createdAt: now,
+            updatedAt: now,
+        };
+        const result = await addressesCollection.insertOne(doc);
+
+        return res.status(201).json({
+            success: true,
+            message: 'Address added successfully',
+            data: { ...doc, _id: result.insertedId },
+        });
+    } catch (err) {
+        return next(err);
+    }
+});
+
+app.delete(
+    '/api/users/me/addresses/:id',
+    requireAuth,
+    async (req, res, next) => {
+        try {
+            if (!ObjectId.isValid(req.params.id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid address id',
+                });
+            }
+
+            const result = await addressesCollection.deleteOne({
+                _id: new ObjectId(req.params.id),
+                userId: req.user.id,
+            });
+            if (result.deletedCount === 0) {
+                return res.status(404).json({
+                    success: false,
+                    message: 'Address not found',
+                });
+            }
+
+            return res.json({
+                success: true,
+                message: 'Address deleted successfully',
+                data: { id: req.params.id },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+// ---------------------------------------------------------------------------
+// Admin
+// ---------------------------------------------------------------------------
+
+app.get(
+    '/api/admin/stats',
+    requireAuth,
+    requireRole('admin'),
+    async (req, res, next) => {
+        try {
+            const [
+                totalUsers,
+                totalCustomers,
+                totalVendors,
+                totalAdmins,
+                totalProducts,
+                pendingProducts,
+                approvedProducts,
+                rejectedProducts,
+                totalOrders,
+                pendingOrders,
+                acceptedOrders,
+                completedOrders,
+                cancelledOrders,
+            ] = await Promise.all([
+                usersCollection.countDocuments({}),
+                usersCollection.countDocuments({ role: 'customer' }),
+                usersCollection.countDocuments({ role: 'vendor' }),
+                usersCollection.countDocuments({ role: 'admin' }),
+                productsCollection.countDocuments({}),
+                productsCollection.countDocuments({ status: 'pending' }),
+                productsCollection.countDocuments({ status: 'approved' }),
+                productsCollection.countDocuments({ status: 'rejected' }),
+                ordersCollection.countDocuments({}),
+                ordersCollection.countDocuments({ status: 'pending' }),
+                ordersCollection.countDocuments({ status: 'accepted' }),
+                ordersCollection.countDocuments({ status: 'completed' }),
+                ordersCollection.countDocuments({ status: 'cancelled' }),
+            ]);
+
+            return res.json({
+                success: true,
+                message: 'Platform statistics retrieved successfully',
+                data: {
+                    users: {
+                        total: totalUsers,
+                        customers: totalCustomers,
+                        vendors: totalVendors,
+                        admins: totalAdmins,
+                    },
+                    products: {
+                        total: totalProducts,
+                        pending: pendingProducts,
+                        approved: approvedProducts,
+                        rejected: rejectedProducts,
+                    },
+                    orders: {
+                        total: totalOrders,
+                        pending: pendingOrders,
+                        accepted: acceptedOrders,
+                        completed: completedOrders,
+                        cancelled: cancelledOrders,
+                    },
+                },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.get(
+    '/api/admin/users',
+    requireAuth,
+    requireRole('admin'),
+    async (req, res, next) => {
+        try {
+            const pagination = parsePagination(req);
+            if (!pagination) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid pagination parameters',
+                });
+            }
+            const { page, limit } = pagination;
+
+            const filter = {};
+            const role =
+                typeof req.query.role === 'string' ? req.query.role.trim() : '';
+            if (role) {
+                if (!['customer', 'vendor', 'admin'].includes(role)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid role parameter',
+                    });
+                }
+                filter.role = role;
+            }
+            const search =
+                typeof req.query.search === 'string'
+                    ? req.query.search.trim()
+                    : '';
+            if (search.length > 80) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid search parameters',
+                });
+            }
+            if (search) {
+                const regex = { $regex: escapeRegExp(search), $options: 'i' };
+                filter.$or = [{ name: regex }, { email: regex }];
+            }
+
+            const projection = {
+                name: 1,
+                email: 1,
+                image: 1,
+                role: 1,
+                requestedRole: 1,
+                emailVerified: 1,
+                isPremium: 1,
+                createdAt: 1,
+                updatedAt: 1,
+            };
+            const total = await usersCollection.countDocuments(filter);
+            const users = await usersCollection
+                .find(filter, { projection })
+                .sort({ createdAt: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit)
+                .toArray();
+
+            return res.json({
+                success: true,
+                message: 'Users retrieved successfully',
+                data: users,
+                meta: {
+                    page,
+                    limit,
+                    total,
+                    totalPages: Math.ceil(total / limit),
+                },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.patch(
+    '/api/admin/users/:id/role',
+    requireAuth,
+    requireRole('admin'),
+    async (req, res, next) => {
+        try {
+            if (!ObjectId.isValid(req.params.id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid user id',
+                });
+            }
+
+            const role = req.body?.role;
+            if (!['customer', 'vendor', 'admin'].includes(role)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid role',
+                });
+            }
+
+            if (String(req.params.id) === String(req.user.id)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'You cannot change your own role',
+                });
+            }
+
+            const targetId = new ObjectId(req.params.id);
+            const target = await usersCollection.findOne({ _id: targetId });
+            if (!target) {
+                return res.status(404).json({
+                    success: false,
+                    message: 'User not found',
+                });
+            }
+
+            if (target.role === 'admin' && role !== 'admin') {
+                const adminCount = await usersCollection.countDocuments({
+                    role: 'admin',
+                });
+                if (adminCount <= 1) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Cannot demote the only admin account',
+                    });
+                }
+            }
+
+            await usersCollection.updateOne(
+                { _id: targetId },
+                { $set: { role, updatedAt: new Date() } }
+            );
+
+            const updated = await usersCollection.findOne(
+                { _id: targetId },
+                {
+                    projection: {
+                        name: 1,
+                        email: 1,
+                        image: 1,
+                        role: 1,
+                        requestedRole: 1,
+                        emailVerified: 1,
+                        isPremium: 1,
+                        createdAt: 1,
+                        updatedAt: 1,
+                    },
+                }
+            );
+
+            return res.json({
+                success: true,
+                message: 'User role updated successfully',
+                data: updated,
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
+app.get(
+    '/api/admin/orders',
+    requireAuth,
+    requireRole('admin'),
+    async (req, res, next) => {
+        try {
+            const pagination = parsePagination(req);
+            if (!pagination) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid pagination parameters',
+                });
+            }
+            const { page, limit } = pagination;
+
+            const filter = {};
+            const status =
+                typeof req.query.status === 'string'
+                    ? req.query.status.trim()
+                    : '';
+            if (status) {
+                if (!ORDER_STATUSES.includes(status)) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Invalid status parameter',
+                    });
+                }
+                filter.status = status;
+            }
+            const search =
+                typeof req.query.search === 'string'
+                    ? req.query.search.trim()
+                    : '';
+            if (search.length > 80) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid search parameters',
+                });
+            }
+            if (search) {
+                const regex = { $regex: escapeRegExp(search), $options: 'i' };
+                filter.$or = [
+                    { customerEmail: regex },
+                    { customerName: regex },
+                    { vendorName: regex },
+                ];
+            }
+
+            const total = await ordersCollection.countDocuments(filter);
+            const orders = await ordersCollection
+                .find(filter)
+                .sort({ createdAt: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit)
+                .toArray();
+
+            return res.json({
+                success: true,
+                message: 'Orders retrieved successfully',
+                data: orders,
+                meta: {
+                    page,
+                    limit,
+                    total,
+                    totalPages: Math.ceil(total / limit),
+                },
+            });
+        } catch (err) {
+            return next(err);
+        }
+    }
+);
+
 app.use((req, res) => {
     res.status(404).json({
         success: false,
