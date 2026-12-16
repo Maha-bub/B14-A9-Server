@@ -55,7 +55,9 @@ app.use(
 app.use(express.json());
 
 // maxPoolSize kept small: each serverless instance holds its own pool.
-const client = new MongoClient(`mongodb+srv://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@cluster0.uhujvlp.mongodb.net/`, { maxPoolSize: 10 });
+// serverSelectionTimeoutMS fails fast (5s) instead of hanging past the
+// serverless invocation timeout when Atlas is unreachable from the host.
+const client = new MongoClient(`mongodb+srv://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@cluster0.uhujvlp.mongodb.net/`, { maxPoolSize: 10, serverSelectionTimeoutMS: 5000 });
 
 export async function connectToMongoDB() {
     await client.connect();
@@ -408,28 +410,33 @@ const addressesCollection = db.collection('addresses');
 const usersCollection = db.collection('user');
 const paymentsCollection = db.collection('payments');
 
-try {
-    await productsCollection.createIndex(
-        { status: 1, isAvailable: 1, createdAt: -1 }
-    );
-    await productsCollection.createIndex({ vendorId: 1, createdAt: -1 });
-    await productsCollection.createIndex({ categories: 1 });
-    await productsCollection.createIndex(
-        { vendorId: 1, name: 1 },
-        { unique: true }
-    );
-    await ordersCollection.createIndex({ customerId: 1, createdAt: -1 });
-    await ordersCollection.createIndex({ vendorId: 1, createdAt: -1 });
-    await ordersCollection.createIndex({ status: 1, createdAt: -1 });
-    await addressesCollection.createIndex({ userId: 1, createdAt: 1 });
-    await paymentsCollection.createIndex({ stripeSessionId: 1 }, { unique: true });
-    await paymentsCollection.createIndex({ userId: 1, createdAt: -1 });
-} catch (err) {
-    console.error(
-        'Failed to create database indexes:',
-        err instanceof Error ? err.message : err
-    );
-}
+// Fire-and-forget: awaiting 9 createIndex calls at module init slows (and
+// can time out) every serverless cold start. Indexes already exist in
+// production; on a fresh database they are created right after boot.
+void (async () => {
+    try {
+        await productsCollection.createIndex(
+            { status: 1, isAvailable: 1, createdAt: -1 }
+        );
+        await productsCollection.createIndex({ vendorId: 1, createdAt: -1 });
+        await productsCollection.createIndex({ categories: 1 });
+        await productsCollection.createIndex(
+            { vendorId: 1, name: 1 },
+            { unique: true }
+        );
+        await ordersCollection.createIndex({ customerId: 1, createdAt: -1 });
+        await ordersCollection.createIndex({ vendorId: 1, createdAt: -1 });
+        await ordersCollection.createIndex({ status: 1, createdAt: -1 });
+        await addressesCollection.createIndex({ userId: 1, createdAt: 1 });
+        await paymentsCollection.createIndex({ stripeSessionId: 1 }, { unique: true });
+        await paymentsCollection.createIndex({ userId: 1, createdAt: -1 });
+    } catch (err) {
+        console.error(
+            'Failed to create database indexes:',
+            err instanceof Error ? err.message : err
+        );
+    }
+})();
 
 // Only approved, available products are publicly visible. Legacy documents
 // without a status (none should exist) are treated as not public.
