@@ -58,7 +58,12 @@ Better Auth directly (sign-in/up, profile update).
    (soft-auth; pending products visible only to owner/admin). Ownership is
    checked server-side on every update/delete/read of owned resources
    (products, orders, addresses), order transitions are conditional
-   updates, and all request bodies are whitelist-validated.
+   updates, and all request bodies are whitelist-validated. The Next.js
+   proxy (`proxy.ts`) additionally redirects anonymous requests for
+   `/cart`, `/dashboard/*` and `/menu/:id` to sign-in before rendering —
+   a presence gate on the Better Auth session cookie or the mirrored JWT
+   cookie (`ph-access-token`, set on the frontend domain by a Server
+   Action); page guards and backend verification remain authoritative.
 5. **Roles:** `user.role` ∈ `customer | vendor | admin` (`input: false` in
    Better Auth), mirrored from `requestedRole` at sign-up by a frontend DB
    hook. **Public sign-up can only create customer/vendor** — selecting
