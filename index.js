@@ -36,6 +36,9 @@ if (missingEnvVars.length > 0) {
 
 const allowedOrigins = [
     'http://localhost:3000',
+    // Deployed frontend (exact origin; FRONTEND_URL remains the preferred
+    // way to configure this per-environment).
+    'https://pizzahub-lac.vercel.app',
     process.env.FRONTEND_URL,
 ].filter(Boolean);
 

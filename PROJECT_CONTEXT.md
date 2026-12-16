@@ -231,7 +231,11 @@ and clean them up.
   Production env vars are set in Vercel. The frontend's
   `NEXT_PUBLIC_API_BASE_URL` points here.
 - Set `FRONTEND_URL` in Vercel (Production) to the deployed frontend origin
-  (CORS + Stripe URLs) once the frontend is deployed, then redeploy.
+  (CORS + Stripe URLs) once the frontend is deployed, then redeploy. The
+  deployed frontend origin `https://pizzahub-lac.vercel.app` is also
+  allowlisted in code. Note: auth cookies are host-scoped — browser calls
+  from the deployed frontend to this backend rely on the JWT cookie/Bearer
+  flow, not the frontend's Better Auth cookie (different host).
   Better Auth cookies are `SameSite=Lax` by default — cross-site production
   deployments need cookie/baseURL review on the frontend.
 - The MongoDB Atlas SRV URI is assembled from `DB_USERNAME`/`DB_PASSWORD`
