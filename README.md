@@ -212,8 +212,12 @@ All responses: `{ success, message, data?, meta? }`. Errors:
 
 ## 🌍 Deployment Notes
 
-- Set `FRONTEND_URL` to the deployed frontend origin (CORS + Stripe
-  success/cancel URLs). Better Auth cookies are `SameSite=Lax` by default —
+- **Production (Vercel):** `https://b14-a9-server-eta.vercel.app`
+  (`vercel.cmd deploy --prod`; the root `index.js` Express app is exported
+  as the serverless handler — `VERCEL=1` guards skip `listen`/`exit`).
+  Production env vars are configured in Vercel.
+- Set `FRONTEND_URL` (Vercel, Production) to the deployed frontend origin
+  (CORS + Stripe success/cancel URLs), then redeploy. Better Auth cookies are `SameSite=Lax` by default —
   cross-site production frontends need cookie review on the Next.js side.
 - Atlas: allowlist the host's IP (or `0.0.0.0/0` consciously).
 - Premium: swap backend `.env` to live keys + a live-mode $50 price when

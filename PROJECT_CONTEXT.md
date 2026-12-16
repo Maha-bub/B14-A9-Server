@@ -224,7 +224,14 @@ and clean them up.
 
 ## Deployment notes
 
-- Set `FRONTEND_URL` to the deployed frontend origin (CORS + Stripe URLs).
+- **Production (Vercel):** `https://b14-a9-server-eta.vercel.app` — deployed
+  with `vercel.cmd deploy --prod` (project `b14-a9-server` linked via
+  `.vercel/`; the root `index.js` Express app is auto-detected, exported as
+  the serverless handler, `VERCEL=1` guards skip `listen`/`process.exit`).
+  Production env vars are set in Vercel. The frontend's
+  `NEXT_PUBLIC_API_BASE_URL` points here.
+- Set `FRONTEND_URL` in Vercel (Production) to the deployed frontend origin
+  (CORS + Stripe URLs) once the frontend is deployed, then redeploy.
   Better Auth cookies are `SameSite=Lax` by default — cross-site production
   deployments need cookie/baseURL review on the frontend.
 - The MongoDB Atlas SRV URI is assembled from `DB_USERNAME`/`DB_PASSWORD`

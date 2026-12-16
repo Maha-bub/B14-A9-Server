@@ -10,6 +10,9 @@ import { mongodbAdapter } from '@better-auth/mongo-adapter';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+// On Vercel the exported app is invoked per-request as a serverless
+// function: never call app.listen() or process.exit() there.
+const isServerless = process.env.VERCEL === '1';
 
 const requiredEnvVars = [
     'DB_USERNAME',
@@ -23,6 +26,11 @@ if (missingEnvVars.length > 0) {
     console.error(
         `Missing required environment variable(s): ${missingEnvVars.join(', ')}`
     );
+    if (isServerless) {
+        throw new Error(
+            `Missing required environment variable(s): ${missingEnvVars.join(', ')}`
+        );
+    }
     process.exit(1);
 }
 
@@ -46,7 +54,8 @@ app.use(
 );
 app.use(express.json());
 
-const client = new MongoClient(`mongodb+srv://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@cluster0.uhujvlp.mongodb.net/`);
+// maxPoolSize kept small: each serverless instance holds its own pool.
+const client = new MongoClient(`mongodb+srv://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@cluster0.uhujvlp.mongodb.net/`, { maxPoolSize: 10 });
 
 export async function connectToMongoDB() {
     await client.connect();
@@ -61,6 +70,9 @@ try {
 } catch (err) {
     console.error('Failed to connect to MongoDB. Server not starting.');
     console.error(err instanceof Error ? err.message : err);
+    if (isServerless) {
+        throw err;
+    }
     process.exit(1);
 }
 
@@ -2403,9 +2415,13 @@ app.use((err, req, res, next) => {
     });
 });
 
-app.listen(PORT, () => {
-    console.log(`Server is running on port ${PORT}`);
-});
+// Local/traditional hosting only. On Vercel the exported app below is the
+// request handler; listening on a port would break the serverless model.
+if (!isServerless) {
+    app.listen(PORT, () => {
+        console.log(`Server is running on port ${PORT}`);
+    });
+}
 
 
 export default app;
