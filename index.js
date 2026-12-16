@@ -58,14 +58,31 @@ app.use(
 app.use(express.json());
 
 // maxPoolSize kept small: each serverless instance holds its own pool.
-// serverSelectionTimeoutMS fails fast (5s) instead of hanging past the
-// serverless invocation timeout when Atlas is unreachable from the host.
-const client = new MongoClient(`mongodb+srv://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@cluster0.uhujvlp.mongodb.net/`, { maxPoolSize: 10, serverSelectionTimeoutMS: 5000 });
+// serverSelectionTimeoutMS bounds DB connect waits on serverless cold
+// starts; connectToMongoDB retries once (see below) instead of hanging
+// until the platform timeout when Atlas discovery is slow.
+const client = new MongoClient(`mongodb+srv://${process.env.DB_USERNAME}:${process.env.DB_PASSWORD}@cluster0.uhujvlp.mongodb.net/`, { maxPoolSize: 10, serverSelectionTimeoutMS: 10000 });
 
 export async function connectToMongoDB() {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
+    // One retry: SRV discovery/TLS on a cold start can exceed a single
+    // selection window on slow networks; a second attempt almost always lands.
+    let lastError;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+            await client.connect();
+            console.log("You successfully connected to MongoDB!");
+            return client;
+        } catch (err) {
+            lastError = err;
+            if (attempt === 1) {
+                console.error(
+                    'MongoDB connect attempt 1 failed, retrying:',
+                    err instanceof Error ? err.message : err
+                );
+            }
+        }
+    }
+    throw lastError;
 }
 
 let db;
